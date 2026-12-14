@@ -34,7 +34,8 @@ moment the transaction happens.
 6. NEW HEAD:  [ z_e(i), z_h(i), z_a ] → fraud probability for transaction i  ◄── NEW
         │
         ▼
-7. TRAIN   LoRA fine-tune on labelled transactions (weighted loss, rare positives)
+7. TRAIN   a) continued pretraining, mixed causal / two-way steps (no labels)  ◄── NEW
+           b) LoRA fine-tune on labelled transactions (weighted loss, rare positives)
         │
         ▼
 8. EVALUATE   time split (train ≤ mid-2027, test later)
@@ -63,8 +64,58 @@ the score use only what is known at that moment, like a real-time system.
 ### What stays the same
 
 - All four parts of the model: token embedding, event encoder, profile encoder, history encoder.
-- The tokenizer and the pretraining objective.
+- The tokenizer.
+- The pretraining objective in two-way steps (masking, tied logits, label smoothing). Only the
+  causal steps of continued pretraining use a different MLM context (see section 3).
 - The default-prediction path, which keeps using two-way mode on the same weights.
 
-The only additions are a causal switch on the history encoder, an event-level head, and
-event-level labels.
+The additions are a causal switch on the history encoder, a continued-pretraining stage with mixed
+causal / two-way steps, an event-level head, and event-level labels.
+
+---
+
+## 3. Training: causal adaptation, then fine-tuning
+
+The existing checkpoint was pretrained with the history encoder in two-way mode only. Switching on
+the causal mask without adapting the model would give it an input pattern it never saw, and weaker
+outputs. So training runs in two stages.
+
+### Stage 1: continued pretraining with mixed modes (no labels)
+
+Start from the existing checkpoint and continue the same self-supervised MLM pretraining, with one
+change:
+
+- Each step randomly runs the history encoder in **two-way** or **causal** mode (for example 50/50,
+  set by a `history_causal_prob` setting).
+- **Two-way steps:** unchanged. The MLM context is `[ẑ_e, z_h(event), z_h(USR)]`.
+- **Causal steps:** the MLM context becomes `[ẑ_e, z_h_causal(event), z_a]`. In causal mode the
+  `[USR]` slot sits at position 0 and sees only itself, so it carries no history; `z_a` (the
+  profile state) takes its place.
+- Masking (token / event / key), tied logits and label smoothing stay the same.
+
+This teaches the same weights to work in both modes. The two-way mode, used for default prediction,
+keeps working; the causal mode becomes usable for transaction scoring.
+
+### Stage 2: fine-tune on the fraud labels
+
+- Add the `EventClassificationHead`: `[z_e(i), z_h_causal(i), z_a]` → fraud probability.
+- Train the head fully, and the backbone through LoRA adapters only.
+- Weighted loss (or focal loss) because fraud is rare; false-positive alerts get a higher weight as
+  hard negatives.
+- Early stopping on validation PR-AUC.
+
+**Pros**
+
+- The backbone is adapted to causal mode, so this is expected to give the best quality.
+- One forward pass scores every transaction of a customer, and the causal setup suits real-time
+  scoring.
+- Stage 1 needs no labels, so most of the adaptation does not depend on the small number of
+  confirmed fraud cases (655).
+
+**Cons**
+
+- Needs a continued-pretraining run (GPU time) before fine-tuning.
+- With only 655 positives, Stage 2 can overfit: keep the head small, use LoRA rather than full
+  fine-tuning, and report confidence intervals.
+- Stage 1 changes the shared weights. Re-check `default_12m` results on the new checkpoint, or keep
+  the old checkpoint for default prediction.
